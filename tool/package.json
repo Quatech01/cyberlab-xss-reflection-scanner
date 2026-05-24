@@ -1,0 +1,12 @@
+﻿{
+  "name": "xss-reflection-scanner-tool",
+  "version": "1.0.0",
+  "description": "XSS reflection scanner — detects unescaped input reflection in HTTP responses",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "author": "Uchechukwu Odoemelam",
+  "license": "MIT",
+  "dependencies": {}
+}
