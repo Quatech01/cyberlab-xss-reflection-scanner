@@ -1,75 +1,71 @@
-﻿const http = require('http');
-const https = require('https');
-const { URL } = require('url');
+'use strict';
+const http = require('http');
 
-// Payloads cover the most common XSS injection vectors:
-// script tags, event handler attributes, SVG onload, and attribute breakout
 const PAYLOADS = [
   '<script>alert(1)</script>',
   '<img src=x onerror=alert(1)>',
-  '<svg onload=alert(1)>',
-  '"><script>alert(xss)</script>',
-  "<script>document.cookie</script>",
+  '"><svg onload=alert(1)>',
+  '<body onload=alert(1)>',
+  "';alert(1)//",
 ];
 
 const ENDPOINTS = [
-  '/search',
-  '/search-safe',
-  '/search-csp',
+  { path: '/search',         param: 'q' },
+  { path: '/search-escaped', param: 'q' },
+  { path: '/search-csp',     param: 'q' },
 ];
 
-function httpGet(targetUrl) {
+function httpGet(url) {
   return new Promise((resolve, reject) => {
-    const parsed = new URL(targetUrl);
-    const client = parsed.protocol === 'https:' ? https : http;
-
-    const options = {
-      hostname: parsed.hostname,
-      port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
-      path: parsed.pathname + parsed.search,
-      method: 'GET',
-      timeout: 5000,
-    };
-
-    const req = client.request(options, (res) => {
+    const req = http.get(url, (res) => {
       let body = '';
       res.on('data', (chunk) => { body += chunk; });
       res.on('end', () => resolve({ status: res.statusCode, body, headers: res.headers }));
     });
-
-    req.on('timeout', () => {
-      req.destroy();
-      reject(new Error('Request timed out'));
-    });
     req.on('error', reject);
-    req.end();
+    req.setTimeout(5000, () => req.destroy(new Error('Request timed out')));
   });
 }
 
-// Returns true if the raw payload appears verbatim in the response body,
-// indicating the server did NOT escape dangerous characters before reflecting.
-function isReflectedUnescaped(body, payload) {
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#x27;');
+}
+
+function isReflectedRaw(payload, body) {
   return body.includes(payload);
 }
 
-async function scanEndpoint(target, endpointPath) {
-  const reflected = [];
-  let failures = 0;
+function isEscaped(payload, body) {
+  const encoded = escapeHtml(payload);
+  return body.includes(encoded) && !body.includes(payload);
+}
 
+async function scanEndpoint(baseUrl, endpoint) {
   for (const payload of PAYLOADS) {
+    const url = `${baseUrl}${endpoint.path}?${endpoint.param}=${encodeURIComponent(payload)}`;
     try {
-      const fullUrl = `${target}${endpointPath}?q=${encodeURIComponent(payload)}`;
-      const response = await httpGet(fullUrl);
+      const resp = await httpGet(url);
+      if (!isReflectedRaw(payload, resp.body)) continue;
 
-      if (isReflectedUnescaped(response.body, payload)) {
-        reflected.push({ payload, evidence: 'Payload found verbatim in response body without HTML encoding' });
-      }
+      const csp = resp.headers['content-security-policy'] || null;
+      return {
+        endpoint: endpoint.path,
+        vulnerability: 'XSS Reflection',
+        evidence: `Payload reflected without HTML encoding: ${payload}`,
+        severity: csp ? 'MEDIUM' : 'HIGH',
+        payload,
+        csp_present: Boolean(csp),
+      };
     } catch (_) {
-      failures++;
+      // skip individual payload failures
     }
   }
-
-  return { reflected, failures };
+  return null;
 }
 
 async function main() {
@@ -79,70 +75,48 @@ async function main() {
 
   const result = {
     target,
-    timestamp: new Date().toISOString(),
+    scanned_at: new Date().toISOString(),
+    endpoints_tested: ENDPOINTS.map((e) => e.path),
     findings: [],
-    summary: {
-      total_endpoints: ENDPOINTS.length,
-      vulnerable_endpoints: 0,
-      safe_endpoints: 0,
-      total_payloads_tested: 0,
-    },
+    summary: '',
   };
 
   try {
-    for (const endpoint of ENDPOINTS) {
-      const { reflected, failures } = await scanEndpoint(target, endpoint);
-      result.summary.total_payloads_tested += PAYLOADS.length;
-
-      const allFailed = failures === PAYLOADS.length;
-
-      if (!allFailed && reflected.length > 0) {
-        result.findings.push({
-          endpoint,
-          vulnerability_type: 'Reflected XSS',
-          severity: 'HIGH',
-          evidence: reflected[0].evidence,
-          payloads_reflected: reflected.map((r) => r.payload),
-          payload_count: reflected.length,
-        });
-        result.summary.vulnerable_endpoints++;
-      } else if (!allFailed) {
-        result.summary.safe_endpoints++;
-      } else {
-        result.summary.safe_endpoints++;
-      }
-    }
+    await httpGet(`${target}/health`);
   } catch (err) {
-    result.summary.scan_error = err.message;
+    result.error = `Cannot reach target: ${err.message}`;
+    result.summary = `Error: cannot reach ${target}`;
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    return;
   }
 
-  // Structured JSON to stdout — consumed by automated tooling and tests
-  console.log(JSON.stringify(result, null, 2));
+  for (const endpoint of ENDPOINTS) {
+    const finding = await scanEndpoint(target, endpoint);
+    if (finding) result.findings.push(finding);
+  }
 
-  // Human-readable summary to stderr — visible in terminal, ignored by parsers
-  process.stderr.write('\n=== XSS Reflection Scanner ===\n');
+  const n = result.findings.length;
+  result.summary = n > 0
+    ? `Found ${n} XSS reflection issue(s) across ${ENDPOINTS.length} endpoints`
+    : `No XSS reflection vulnerabilities found across ${ENDPOINTS.length} endpoints`;
+
+  process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+
+  process.stderr.write('\n--- XSS Reflection Scanner ---\n');
   process.stderr.write(`Target : ${target}\n`);
-  process.stderr.write(`Scanned: ${ENDPOINTS.length} endpoints, ${result.summary.total_payloads_tested} payload tests\n`);
-  process.stderr.write(`Vulnerable: ${result.summary.vulnerable_endpoints}  |  Safe: ${result.summary.safe_endpoints}\n`);
-
-  if (result.findings.length > 0) {
-    process.stderr.write('\nVulnerable endpoints:\n');
-    result.findings.forEach((f) => {
-      process.stderr.write(`  [${f.severity}] ${f.endpoint} — ${f.vulnerability_type}\n`);
-      process.stderr.write(`         ${f.evidence}\n`);
-    });
-  } else {
-    process.stderr.write('\nNo reflected XSS vulnerabilities found.\n');
-  }
+  process.stderr.write(`Tested : ${result.endpoints_tested.join(', ')}\n`);
+  process.stderr.write(`Issues : ${n}\n`);
+  result.findings.forEach((f) => {
+    process.stderr.write(`  [${f.severity}] ${f.endpoint}: ${f.evidence}\n`);
+  });
 }
 
 main().catch((err) => {
-  // Always emit valid JSON so callers never receive unparseable output
-  console.log(JSON.stringify({
+  const out = {
     target: 'unknown',
-    timestamp: new Date().toISOString(),
+    error: err.message,
     findings: [],
-    summary: { total_endpoints: 0, vulnerable_endpoints: 0, safe_endpoints: 0, total_payloads_tested: 0, fatal_error: err.message },
-  }));
-  process.exit(1);
+    summary: `Fatal error: ${err.message}`,
+  };
+  process.stdout.write(JSON.stringify(out, null, 2) + '\n');
 });

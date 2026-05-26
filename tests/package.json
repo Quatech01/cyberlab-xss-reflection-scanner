@@ -1,10 +1,11 @@
-﻿{
+{
   "name": "xss-reflection-scanner-tests",
   "version": "1.0.0",
-  "description": "Test suite for the XSS reflection scanner project",
+  "description": "Tests for XSS reflection scanner",
   "scripts": {
     "test": "node --test test.js"
   },
   "author": "Uchechukwu Odoemelam",
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {}
 }

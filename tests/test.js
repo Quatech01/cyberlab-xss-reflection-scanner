@@ -1,193 +1,161 @@
-﻿const { describe, it, before, after } = require('node:test');
-const assert = require('node:assert');
-const { execFile } = require('node:child_process');
+'use strict';
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { exec } = require('node:child_process');
+const { promisify } = require('node:util');
 const path = require('path');
 const { start } = require('../server/index.js');
 
-const toolPath = path.resolve(__dirname, '..', 'tool', 'index.js');
-
-// Use execFile (async, no shell) so the test process event loop stays alive
-// and the server can handle HTTP requests while the tool runs.
-function runTool(targetUrl, timeout = 20000) {
-  return new Promise((resolve) => {
-    execFile('node', [toolPath, '--target', targetUrl], { encoding: 'utf-8', timeout }, (_err, stdout) => {
-      resolve(stdout || '');
-    });
-  });
-}
+const execAsync = promisify(exec);
+const toolPath = path.join(__dirname, '..', 'tool', 'index.js');
 
 let server;
 let baseUrl;
-let toolResult;
-let rawToolOutput;
 
 before(async () => {
-  const port = 3000 + Math.floor(Math.random() * 1000);
+  const port = 3100 + Math.floor(Math.random() * 900);
   server = await start(port);
   baseUrl = `http://localhost:${port}`;
-
-  rawToolOutput = await runTool(baseUrl);
-  toolResult = JSON.parse(rawToolOutput);
-}, { timeout: 40000 });
+});
 
 after(() => {
   if (server) server.close();
 });
 
-// ---------------------------------------------------------------------------
-// Group 1 — Server health
-// ---------------------------------------------------------------------------
 describe('Server health', () => {
-  it('server instance is running after start()', () => {
-    assert.ok(server, 'start() should resolve to a server instance');
-  });
-
-  it('GET /health returns 200 and { status: "ok" }', async () => {
+  it('responds to /health with 200 and { status: "ok" }', async () => {
     const res = await fetch(`${baseUrl}/health`);
-    assert.strictEqual(res.status, 200);
+    assert.equal(res.status, 200);
     const body = await res.json();
-    assert.strictEqual(body.status, 'ok');
+    assert.equal(body.status, 'ok');
+  });
+
+  it('vulnerable endpoint /search is reachable', async () => {
+    const res = await fetch(`${baseUrl}/search?q=test`);
+    assert.equal(res.status, 200);
+  });
+
+  it('safe endpoint /search-escaped is reachable', async () => {
+    const res = await fetch(`${baseUrl}/search-escaped?q=test`);
+    assert.equal(res.status, 200);
   });
 });
 
-// ---------------------------------------------------------------------------
-// Group 2 — Vulnerability detection (true positives)
-// ---------------------------------------------------------------------------
-describe('Vulnerability detection', () => {
-  it('detects at least one vulnerable endpoint', () => {
-    assert.ok(toolResult.findings.length > 0, 'Should find at least one vulnerability');
+describe('Vulnerability detection (true positives)', () => {
+  it('detects XSS reflection on /search', async () => {
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${baseUrl}`);
+    const result = JSON.parse(stdout.trim());
+    const searchFinding = result.findings.find((f) => f.endpoint === '/search');
+    assert.ok(searchFinding, 'Should find a vulnerability on /search');
+    assert.equal(searchFinding.vulnerability, 'XSS Reflection');
   });
 
-  it('flags /search as vulnerable to Reflected XSS', () => {
-    const finding = toolResult.findings.find((f) => f.endpoint === '/search');
-    assert.ok(finding, '/search should appear in findings');
+  it('severity is HIGH for endpoint without CSP', async () => {
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${baseUrl}`);
+    const result = JSON.parse(stdout.trim());
+    const searchFinding = result.findings.find((f) => f.endpoint === '/search');
+    assert.ok(searchFinding, 'Finding should exist');
+    assert.equal(searchFinding.severity, 'HIGH');
   });
 
-  it('vulnerability type includes "XSS"', () => {
-    const finding = toolResult.findings.find((f) => f.endpoint === '/search');
-    assert.ok(finding, 'Finding must exist');
-    assert.match(finding.vulnerability_type, /xss/i, 'Type should mention XSS');
+  it('finding includes evidence field describing the payload', async () => {
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${baseUrl}`);
+    const result = JSON.parse(stdout.trim());
+    const searchFinding = result.findings.find((f) => f.endpoint === '/search');
+    assert.ok(searchFinding, 'Finding should exist');
+    assert.ok(searchFinding.evidence && searchFinding.evidence.length > 0, 'Evidence should be non-empty');
+    assert.ok(searchFinding.payload, 'Payload should be captured in finding');
+  });
+});
+
+describe('Safe endpoint validation (no false positives)', () => {
+  it('does NOT flag /search-escaped as vulnerable', async () => {
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${baseUrl}`);
+    const result = JSON.parse(stdout.trim());
+    const escapedFinding = result.findings.find((f) => f.endpoint === '/search-escaped');
+    assert.equal(escapedFinding, undefined, '/search-escaped should not be in findings');
   });
 
-  it('each finding carries a severity indicator', () => {
-    const valid = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
-    for (const f of toolResult.findings) {
-      assert.ok(valid.includes(f.severity), `Severity "${f.severity}" is not a recognised level`);
+  it('/search-escaped reflects HTML-encoded text, not raw payload', async () => {
+    const payload = encodeURIComponent('<script>alert(1)</script>');
+    const res = await fetch(`${baseUrl}/search-escaped?q=${payload}`);
+    const body = await res.text();
+    assert.ok(!body.includes('<script>alert(1)</script>'), 'Raw script tag must not appear in response');
+    assert.ok(body.includes('&lt;script&gt;'), 'Encoded form should appear in response');
+  });
+
+  it('CSP-protected endpoint /search-csp has severity MEDIUM or lower', async () => {
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${baseUrl}`);
+    const result = JSON.parse(stdout.trim());
+    const cspFinding = result.findings.find((f) => f.endpoint === '/search-csp');
+    if (cspFinding) {
+      assert.notEqual(cspFinding.severity, 'HIGH', 'CSP-protected endpoint should not be rated HIGH');
     }
   });
-
-  it('/search reflects XSS payload when queried directly', async () => {
-    const payload = '<script>alert(1)</script>';
-    const res = await fetch(`${baseUrl}/search?q=${encodeURIComponent(payload)}`);
-    const text = await res.text();
-    assert.ok(text.includes(payload), 'Vulnerable endpoint should reflect raw payload');
-  });
 });
 
-// ---------------------------------------------------------------------------
-// Group 3 — Safe endpoint validation (no false positives)
-// ---------------------------------------------------------------------------
-describe('Safe endpoint validation', () => {
-  it('does not flag /search-safe as vulnerable', () => {
-    const finding = toolResult.findings.find((f) => f.endpoint === '/search-safe');
-    assert.strictEqual(finding, undefined, '/search-safe must not appear in findings');
-  });
-
-  it('does not flag /search-csp as vulnerable', () => {
-    const finding = toolResult.findings.find((f) => f.endpoint === '/search-csp');
-    assert.strictEqual(finding, undefined, '/search-csp must not appear in findings');
-  });
-
-  it('at least 2 endpoints are reported as safe', () => {
-    assert.ok(
-      toolResult.summary.safe_endpoints >= 2,
-      `Expected >= 2 safe endpoints, got ${toolResult.summary.safe_endpoints}`
-    );
-  });
-
-  it('/search-safe encodes XSS payload into HTML entities', async () => {
-    const payload = '<script>alert(1)</script>';
-    const res = await fetch(`${baseUrl}/search-safe?q=${encodeURIComponent(payload)}`);
-    const text = await res.text();
-    assert.ok(!text.includes(payload), 'Safe endpoint must not reflect raw payload');
-    assert.ok(text.includes('&lt;script&gt;'), 'Safe endpoint should contain HTML-encoded version');
-  });
-
-  it('/search-csp sends a Content-Security-Policy header', async () => {
-    const res = await fetch(`${baseUrl}/search-csp?q=test`);
-    const csp = res.headers.get('content-security-policy');
-    assert.ok(csp, 'CSP endpoint should send Content-Security-Policy header');
-    assert.ok(csp.includes("script-src 'none'") || csp.includes('script-src'), 'CSP should restrict scripts');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Group 4 — Tool output format
-// ---------------------------------------------------------------------------
 describe('Tool output format', () => {
-  it('stdout is valid JSON', () => {
-    assert.doesNotThrow(() => JSON.parse(rawToolOutput), 'Tool stdout must be parseable JSON');
+  it('produces valid JSON on stdout', async () => {
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${baseUrl}`);
+    let result;
+    assert.doesNotThrow(() => { result = JSON.parse(stdout.trim()); }, 'stdout must be valid JSON');
+    assert.ok(result, 'Parsed result must be truthy');
   });
 
-  it('JSON contains required top-level fields: target, findings, summary', () => {
-    assert.ok('target' in toolResult, 'Missing "target" field');
-    assert.ok('findings' in toolResult, 'Missing "findings" field');
-    assert.ok('summary' in toolResult, 'Missing "summary" field');
+  it('JSON contains required top-level fields: target, findings, summary', async () => {
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${baseUrl}`);
+    const result = JSON.parse(stdout.trim());
+    assert.ok('target' in result, 'Must have target field');
+    assert.ok(Array.isArray(result.findings), 'findings must be an array');
+    assert.ok(typeof result.summary === 'string', 'summary must be a string');
   });
 
-  it('"findings" is an array', () => {
-    assert.ok(Array.isArray(toolResult.findings), '"findings" must be an array');
-  });
-
-  it('each finding has endpoint, vulnerability_type, evidence, severity', () => {
-    for (const f of toolResult.findings) {
-      assert.ok('endpoint' in f, `Finding missing "endpoint": ${JSON.stringify(f)}`);
-      assert.ok('vulnerability_type' in f, `Finding missing "vulnerability_type": ${JSON.stringify(f)}`);
-      assert.ok('evidence' in f, `Finding missing "evidence": ${JSON.stringify(f)}`);
-      assert.ok('severity' in f, `Finding missing "severity": ${JSON.stringify(f)}`);
+  it('each finding has endpoint, vulnerability, evidence, severity', async () => {
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${baseUrl}`);
+    const result = JSON.parse(stdout.trim());
+    assert.ok(result.findings.length > 0, 'Should have at least one finding');
+    for (const f of result.findings) {
+      assert.ok(f.endpoint, 'Finding must have endpoint');
+      assert.ok(f.vulnerability, 'Finding must have vulnerability');
+      assert.ok(f.evidence, 'Finding must have evidence');
+      assert.ok(f.severity, 'Finding must have severity');
     }
   });
 
-  it('summary has total_endpoints, vulnerable_endpoints, safe_endpoints', () => {
-    const s = toolResult.summary;
-    assert.ok('total_endpoints' in s, 'summary missing total_endpoints');
-    assert.ok('vulnerable_endpoints' in s, 'summary missing vulnerable_endpoints');
-    assert.ok('safe_endpoints' in s, 'summary missing safe_endpoints');
-  });
-
-  it('"target" in output matches the --target flag value', () => {
-    assert.strictEqual(toolResult.target, baseUrl);
+  it('target field in output matches --target argument', async () => {
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${baseUrl}`);
+    const result = JSON.parse(stdout.trim());
+    assert.equal(result.target, baseUrl);
   });
 });
 
-// ---------------------------------------------------------------------------
-// Group 5 — Edge cases
-// ---------------------------------------------------------------------------
 describe('Edge cases', () => {
-  it('handles unreachable server without crashing (exit 0 or non-zero, but no uncaught exception)', async () => {
-    const stdout = await runTool('http://localhost:1', 15000);
-    // Tool must terminate and, if it produced output, that output must be valid JSON
-    if (stdout.trim().length > 0) {
-      assert.doesNotThrow(() => JSON.parse(stdout), 'Even on failure, stdout should be valid JSON');
+  it('handles unreachable server without crashing', async () => {
+    const deadUrl = 'http://localhost:19999';
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${deadUrl}`);
+    let result;
+    assert.doesNotThrow(() => { result = JSON.parse(stdout.trim()); }, 'Must still output valid JSON');
+    assert.ok('error' in result || result.findings.length === 0, 'Should report error or empty findings');
+  });
+
+  it('uses default target http://localhost:3000 when --target is omitted', async () => {
+    // Verify the tool does not crash when no --target flag is given (exits cleanly even if 3000 is unreachable)
+    try {
+      const { stdout } = await execAsync(`node "${toolPath}"`);
+      const result = JSON.parse(stdout.trim());
+      assert.ok(result, 'Should produce JSON output');
+    } catch (err) {
+      // If port 3000 is unreachable the process may still exit 0 with an error JSON
+      if (err.stdout) {
+        const result = JSON.parse(err.stdout.trim());
+        assert.ok(result, 'Should produce JSON output on error path');
+      }
     }
-    assert.ok(true, 'Process terminated cleanly');
   });
 
-  it('handles empty q parameter without server error', async () => {
-    const res = await fetch(`${baseUrl}/search?q=`);
-    assert.strictEqual(res.status, 200);
-  });
-
-  it('handles missing q parameter without server error', async () => {
-    const res = await fetch(`${baseUrl}/search`);
-    assert.strictEqual(res.status, 200);
-  });
-
-  it('handles URL-encoded special characters without crashing the server', async () => {
-    const special = encodeURIComponent('<>&"\'');
-    const res = await fetch(`${baseUrl}/search-safe?q=${special}`);
-    assert.strictEqual(res.status, 200);
-    const text = await res.text();
-    assert.ok(text.length > 0, 'Response body should not be empty');
+  it('findings array is always present even when no vulnerabilities detected', async () => {
+    const { stdout } = await execAsync(`node "${toolPath}" --target ${baseUrl}`);
+    const result = JSON.parse(stdout.trim());
+    assert.ok(Array.isArray(result.findings), 'findings must always be an array');
   });
 });

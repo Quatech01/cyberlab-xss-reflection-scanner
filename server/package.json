@@ -1,7 +1,7 @@
-﻿{
+{
   "name": "xss-reflection-scanner-server",
   "version": "1.0.0",
-  "description": "Demo server with vulnerable and safe XSS reflection endpoints",
+  "description": "Demo server for XSS reflection scanner",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
